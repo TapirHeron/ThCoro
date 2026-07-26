@@ -4,6 +4,11 @@
 #include <exception>
 #include <optional>
 
+
+// Lazy coroutine task.  Initial suspend so the caller decides when to
+// drive it.  FinalAwaiter fires the on_complete callback and (iff the
+// task was co_awaited) symmetric-transfers to the continuation.
+
 namespace thcoro {
 
 // Callback type for completion notification

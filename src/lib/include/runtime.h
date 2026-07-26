@@ -7,8 +7,16 @@
 #include <coroutine>
 #include <memory>
 #include <optional>
+#include <thread>
+#include <atomic>
+#include <condition_variable>
+#include <random>
 
 namespace thcoro {
+
+// m:n work-stealing runtime.  N worker threads each own a local deque;
+// a shared global queue catches cross-thread submissions.  Workers
+// steal from siblings when idle.  Single-worker mode elides local locks.
 
 template<typename T> class Task;
 template<typename T> class JoinHandle;
@@ -26,9 +34,18 @@ struct task_value_type<Task<void>> {
     using type = void;
 };
 
+struct RuntimeConfig {
+    size_t worker_count = 0;  // 0 = std::thread::hardware_concurrency()
+};
+
+// Per-worker: local LIFO deque (owner back, thieves front).
+// Internal — defined in runtime.cpp.
 class Runtime {
 public:
-    Runtime();
+    // Number of worker threads.  0 = hardware_concurrency.
+    using Config = RuntimeConfig;
+
+    explicit Runtime(Config config = RuntimeConfig{});
     ~Runtime();
 
     Runtime(const Runtime&) = delete;
@@ -41,28 +58,49 @@ public:
     template<typename F>
     auto spawn(F&& func);
 
+    // Push to current worker's local deque, or global queue if no worker.
     void schedule(std::coroutine_handle<> h);
-    void add_timer(std::chrono::steady_clock::time_point deadline, std::coroutine_handle<> h);
+    void schedule_global(std::coroutine_handle<> h);
+    void add_timer(std::chrono::steady_clock::time_point deadline,
+                   std::coroutine_handle<> h);
     void schedule_destroy(std::coroutine_handle<> h);
 
+    size_t worker_count() const noexcept;
+    bool single_worker() const noexcept;
+    void wake_all();
+
 private:
+    friend class Worker;
+
+    struct TimerEntry;
     void process_timers();
     void process_destroy();
+    std::chrono::steady_clock::time_point next_timer_deadline() const;
 
-    std::vector<std::coroutine_handle<>> ready_queue_;
-    std::mutex queue_mutex_;
+    // ---- shared state ----
+    std::vector<std::coroutine_handle<>> global_queue_;
+    std::mutex global_queue_mutex_;
 
-    struct TimerEntry {
-        std::chrono::steady_clock::time_point deadline;
-        std::coroutine_handle<> handle;
-        bool operator<(const TimerEntry& o) const { return deadline > o.deadline; }
-    };
     std::priority_queue<TimerEntry> timer_queue_;
-    std::mutex timer_mutex_;
+    mutable std::mutex timer_mutex_;
 
     std::vector<std::coroutine_handle<>> destroy_queue_;
     std::mutex destroy_mutex_;
+
+    std::vector<std::unique_ptr<class Worker>> workers_;
+
+    std::atomic<bool> stop_{false};
+
+    // parking / wakeup
+    std::mutex wake_mutex_;
+    std::condition_variable wake_cv_;
+
+    // block_on synchronisation
+    std::mutex completion_mutex_;
+    std::condition_variable completion_cv_;
 };
+
+// ---- spawn template (must stay in header) ----
 
 template<typename T>
 struct SpawnContext {
@@ -72,29 +110,7 @@ struct SpawnContext {
 };
 
 template<typename T>
-inline void spawn_complete_cb(void* data) {
-    auto* ctx = static_cast<SpawnContext<T>*>(data);
-    auto& p = ctx->handle.promise();
-
-    if constexpr (!std::is_void_v<T>) {
-        ctx->state->value = std::move(p.value_);
-    }
-    if (p.exception_) {
-        ctx->state->exception = p.exception_;
-        ctx->state->has_exception = true;
-    }
-    ctx->state->ready.store(true, std::memory_order_release);
-
-    auto waiter = ctx->state->awaiter;
-    ctx->state->awaiter = nullptr;
-    if (waiter) {
-        ctx->runtime->schedule(waiter);
-    }
-
-    ctx->runtime->schedule_destroy(ctx->handle);
-
-    delete ctx;
-}
+void spawn_complete_cb(void* data);
 
 template<typename F>
 auto Runtime::spawn(F&& func) {
@@ -112,12 +128,15 @@ auto Runtime::spawn(F&& func) {
 
     schedule(handle);
 
-    return JoinHandle<T>(state);
+    return JoinHandle<T>(std::move(state));
 }
 
-namespace detail { extern thread_local Runtime* current_runtime; }
+namespace detail {
+    extern thread_local Runtime* current_runtime;
+    extern thread_local class Worker* current_worker;
+}
 
-// Free-function spawn using current thread's runtime
+// Free-function spawn (uses thread-local current runtime).
 template<typename F>
 auto spawn(F&& func) {
     return detail::current_runtime->spawn(std::forward<F>(func));
